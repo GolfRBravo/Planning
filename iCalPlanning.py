@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import openpyxl
 from datetime import datetime, timedelta
 from pytz import timezone
 from ics import Calendar, Event
@@ -52,7 +53,7 @@ def determine_transparency(code):
     transparent_codes = {"V", "VW", "R", "r", "VF", "VB", "OV", "SV", "UV", "VGR", "X"}
     return "TRANSPARENT" if code in transparent_codes else "OPAQUE"
 
-def process_event(event_date, code, legend_dict):
+def process_event(event_date, code, legend_dict, comment=""):
     clean_code = str(code).strip()
     event_description = legend_dict.get(clean_code, clean_code)
     summary = event_description.split(",")[0].strip() if "," in event_description else event_description
@@ -78,12 +79,15 @@ def process_event(event_date, code, legend_dict):
         start_datetime = event_date
         end_datetime = event_date + timedelta(days=1)
 
+    clean_comment = comment.strip() if comment else ""
+    description = f"{event_description}\nOpmerking: {clean_comment}" if clean_comment else event_description
+
     return {
         "dtstart": start_datetime,
         "dtend": end_datetime,
         "summary": summary,
         "location": location,
-        "description": event_description,
+        "description": description,
         "transparency": determine_transparency(clean_code),
     }
 
@@ -128,7 +132,28 @@ def find_date_row_and_col(df):
                 return r_idx, c_idx
     return 9, 3
 
-def extract_month_events(df, month_name, row_1based, filename):
+def extract_cell_comments(uploaded_file, sheet_name):
+    """Leest optionele Excel-opmerkingen uit op een tabblad als {(row_0based, col_0based): tekst}."""
+    try:
+        uploaded_file.seek(0)
+        wb = openpyxl.load_workbook(uploaded_file, data_only=True)
+        if sheet_name not in wb.sheetnames:
+            return {}
+        ws = wb[sheet_name]
+        comments = {}
+        for r in range(1, ws.max_row + 1):
+            for c in range(1, ws.max_column + 1):
+                cell = ws.cell(row=r, column=c)
+                if cell.comment and cell.comment.text:
+                    text = cell.comment.text.strip()
+                    if text:
+                        comments[(r - 1, c - 1)] = text
+        return comments
+    except Exception:
+        # Uitzondering op opmerkingen mag de kalenderexport nooit blokkeren
+        return {}
+
+def extract_month_events(uploaded_file, df, sheet_name, month_name, row_1based, filename, include_comments=True):
     month_num = all_months[month_name]
     year = extract_year(df, filename, month_num)
     date_row_idx, start_col_idx = find_date_row_and_col(df)
@@ -137,17 +162,21 @@ def extract_month_events(df, month_name, row_1based, filename):
     if user_row_idx < 0 or user_row_idx >= len(df):
         return []
 
+    cell_comments = extract_cell_comments(uploaded_file, sheet_name) if include_comments else {}
+
     dates = df.iloc[date_row_idx, start_col_idx:]
     events = df.iloc[user_row_idx, start_col_idx:]
+    col_indices = range(start_col_idx, start_col_idx + len(dates))
     month_events = []
 
-    for day, code in zip(dates, events):
+    for col_idx, day, code in zip(col_indices, dates, events):
         if pd.notna(day) and pd.notna(code):
             if isinstance(day, (datetime, pd.Timestamp)):
                 day = day.day
             if isinstance(day, (int, float)) and 1 <= int(day) <= 31:
                 event_date = datetime(year, month_num, int(day))
-                ev_data = process_event(event_date, str(code), legend)
+                comment = cell_comments.get((user_row_idx, col_idx), "")
+                ev_data = process_event(event_date, str(code), legend, comment=comment)
                 ev_data["dtstart"] = convert_to_local_time(ev_data["dtstart"])
                 ev_data["dtend"] = convert_to_local_time(ev_data["dtend"])
                 month_events.append(ev_data)
@@ -164,6 +193,7 @@ month_options = ["(geen)"] + list(all_months.keys())
 with st.sidebar:
     st.header("Instellingen")
     user_name = st.text_input("Naam voor bestand", "BOUCHE G")
+    include_comments = st.checkbox("Neem Excel-opmerkingen op", value=True)
 
     st.subheader("Maand 1")
     month_1 = st.selectbox("Kies maand 1", month_options, index=1, key="m1")
@@ -177,6 +207,7 @@ uploaded_file = st.file_uploader("Kies een Excel bestand", type=["xlsx", "xls"])
 
 if uploaded_file and st.button("Genereer Kalender"):
     try:
+        uploaded_file.seek(0)
         excel_file = pd.ExcelFile(uploaded_file)
         sheet_map = {sheet.strip().lower(): sheet for sheet in excel_file.sheet_names}
 
@@ -191,8 +222,18 @@ if uploaded_file and st.button("Genereer Kalender"):
 
         for m_name, r_idx in tasks:
             if m_name in all_months and m_name in sheet_map:
-                df = pd.read_excel(uploaded_file, sheet_name=sheet_map[m_name], header=None)
-                ev_list = extract_month_events(df, m_name, r_idx, uploaded_file.name)
+                actual_sheet = sheet_map[m_name]
+                uploaded_file.seek(0)
+                df = pd.read_excel(uploaded_file, sheet_name=actual_sheet, header=None)
+                ev_list = extract_month_events(
+                    uploaded_file,
+                    df,
+                    actual_sheet,
+                    m_name,
+                    r_idx,
+                    uploaded_file.name,
+                    include_comments=include_comments,
+                )
                 all_output_events.extend(ev_list)
                 processed_labels.append(f"{m_name} (rij {r_idx})")
 
